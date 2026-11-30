@@ -14,6 +14,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(DirectCardPaymentPlugin.class);
         registerPlugin(ForwarderServicePlugin.class);
         registerPlugin(NetworkPrinterPlugin.class);
+        registerPlugin(PageZoomPlugin.class);
         registerPlugin(PaymentTerminalDiscoveryPlugin.class);
         registerPlugin(SecondaryDisplayPlugin.class);
         registerPlugin(UsbPrinterPlugin.class);

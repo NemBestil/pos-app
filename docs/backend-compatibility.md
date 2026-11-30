@@ -26,6 +26,12 @@ Both POS generations retain these contracts, already supported by app 1.4.7:
 
 See [receipt delivery](receipt-printing.md), [terminal monitoring](payment-terminals.md) and [USB access](usb-access.md) for hardware behavior.
 
+## Optional WebView page zoom
+
+The primary WebView advertises `PageZoom` through the existing Capacitor bridge on allowed installation hosts. `getStatus({ host })` returns `{ supported: true, percent }` for the current HTTPS installation on a non-wide WebView and `{ supported: false }` otherwise. `setZoom({ host, percent })` accepts 80, 90, 100, 110, 120 or 130 and returns the accepted `percent`. Both calls check the current host against the bridge allowlist. Hosted POS shows the control only after successful capability detection, independently of the installation's app version requirements.
+
+Android stores the chosen step per installation host. It uses the WebView's native initial scale with the display density accounted for, allowing the document viewport to reflow. The default step (100%) restores the WebView default. Navigation reapplies the destination's setting, and the launcher uses its default scale. Zoom has no forwarding or server dependency.
+
 ## Hibernating sockets in app 1.4.11
 
 The WebSocket upgrade includes `X-Nembestil-Hibernation: 1`, and `connection.register` adds `hibernation: true` without changing protocol version 4. The header lets Cloudflare select the hibernating endpoint before upgrading; registration verifies the capability. An older server ignores both additions. Only `connection.ready` with `heartbeatMode: "cloudflare-auto"`, `heartbeatIntervalMs: 30000` and `heartbeatTimeoutMs: 90000` enables the new mode.

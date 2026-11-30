@@ -107,8 +107,12 @@ public final class WebViewSentrySupport {
     }
 
     private static final class SentryBridgeWebViewClient extends BridgeWebViewClient {
+        private final Bridge bridge;
+        private String failedPosDocument;
+
         SentryBridgeWebViewClient(Bridge bridge) {
             super(bridge);
+            this.bridge = bridge;
         }
 
         @Override
@@ -140,6 +144,20 @@ public final class WebViewSentrySupport {
         }
 
         @Override
+        public void onPageCommitVisible(WebView view, String url) {
+            super.onPageCommitVisible(view, url);
+
+            // Before commit, the failing navigation can supersede a launcher load.
+            String documentUrl = withoutFragment(url);
+            String currentUrl = view.getUrl();
+            if (documentUrl.equals(failedPosDocument) && currentUrl != null
+                && documentUrl.equals(withoutFragment(currentUrl))) {
+                failedPosDocument = null;
+                view.loadUrl(bridge.getLocalUrl() + "/?reason=pos-unavailable");
+            }
+        }
+
+        @Override
         public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
             Map<String, Object> data = new HashMap<>();
             data.put("url", stripUrlDetails(request.getUrl().toString()));
@@ -157,8 +175,9 @@ public final class WebViewSentrySupport {
 
         @Override
         public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse errorResponse) {
+            Uri url = request.getUrl();
             Map<String, Object> data = new HashMap<>();
-            data.put("url", stripUrlDetails(request.getUrl().toString()));
+            data.put("url", stripUrlDetails(url.toString()));
             data.put("mainFrame", request.isForMainFrame());
             data.put("statusCode", errorResponse.getStatusCode());
             data.put("reasonPhrase", errorResponse.getReasonPhrase());
@@ -169,6 +188,16 @@ public final class WebViewSentrySupport {
             }
 
             super.onReceivedHttpError(view, request, errorResponse);
+
+            if (request.isForMainFrame() && "https".equals(url.getScheme())
+                && bridge.getAppAllowNavigationMask().matches(url.getHost())) {
+                failedPosDocument = withoutFragment(url.toString());
+            }
+        }
+
+        private static String withoutFragment(String url) {
+            int fragment = url.indexOf('#');
+            return fragment < 0 ? url : url.substring(0, fragment);
         }
     }
 

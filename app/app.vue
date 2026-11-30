@@ -56,7 +56,8 @@ const isFetchingInstallation = ref(false)
 const isLaunchingInstallation = ref(false)
 const fetchError = ref('')
 const launcherError = ref('')
-const launcherNotice = ref('')
+const launcherNotice = ref<{ title: string, description: string, icon: string } | null>(null)
+let launcherNoticeTimer: number | undefined
 const selectedInstallationId = ref('')
 const installations = ref<SavedInstallation[]>([])
 const candidateInstallation = ref<SavedInstallation | null>(null)
@@ -162,8 +163,24 @@ const {
 } = useAppReleaseUpdate()
 
 onMounted(() => {
-  if (new URL(window.location.href).searchParams.get('reason') === 'app-version') {
-    launcherNotice.value = 'You were logged out because this installation requires a different app version. Install the required app update before continuing.'
+  const reason = new URL(window.location.href).searchParams.get('reason')
+  if (reason === 'app-version') {
+    launcherNotice.value = {
+      title: 'App update required',
+      description: 'You were logged out because this installation requires a different app version. Install the required app update before continuing.',
+      icon: 'i-lucide-log-out'
+    }
+  } else if (reason === 'pos-unavailable') {
+    launcherNotice.value = {
+      title: 'POS is temporarily unavailable',
+      description: 'The POS website may be undergoing maintenance. Try opening POS again in a moment.',
+      icon: 'i-lucide-triangle-alert'
+    }
+    launcherNoticeTimer = window.setTimeout(() => {
+      launcherNotice.value = null
+    }, 30_000)
+  }
+  if (launcherNotice.value) {
     window.history.replaceState(null, '', '/')
   }
   installations.value = readInstallations()
@@ -188,6 +205,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  window.clearTimeout(launcherNoticeTimer)
   document.removeEventListener('visibilitychange', onLauncherVisibilityChange)
   window.removeEventListener('online', recheckLauncherConnection)
 })
@@ -733,9 +751,7 @@ function getErrorMessage(error: unknown) {
             v-if="launcherNotice"
             color="warning"
             variant="soft"
-            icon="i-lucide-log-out"
-            title="App update required"
-            :description="launcherNotice"
+            v-bind="launcherNotice"
             class="mb-6"
           />
           <UAlert v-if="startupError" color="error" :title="startupError" class="mb-6" />

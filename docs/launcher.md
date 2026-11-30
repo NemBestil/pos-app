@@ -12,6 +12,8 @@ The selected installation is checked automatically on startup, selection, return
 
 The home screen displays the selected installation URL and checking/connected/unavailable status. Unavailable installations show Wi-Fi/LAN, Chrome/browser internet-check and device-restart guidance. **Open POS** is enabled only after a successful check and startup permission initialization. Opening performs another fresh check and retains the existing installation-specific app-version gate. Automatic checks never prompt for an update or navigate. Network failures during wizard verification include the attempted URL, ID check and the same troubleshooting advice.
 
+When an HTTP error response (400 or higher) becomes the main document in the primary Android WebView, the app returns to the packaged launcher and shows a maintenance notice for 30 seconds. Errors on subresources and background requests do not return the operator to the launcher.
+
 After **Manage installations → Add installation → Verify → Add installation**, return to the home screen with the saved installation selected, without opening the POS automatically. The original first-installation **Open POS** flow still saves and launches through the version gate. The management list also displays each installation's full URL.
 
 ## Saved-domain migration
