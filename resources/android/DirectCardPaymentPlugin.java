@@ -42,8 +42,12 @@ public class DirectCardPaymentPlugin extends Plugin {
                 result.put("supported", true);
                 result.put("forwarderId", service.directPaymentForwarderId());
                 result.put("terminalIds", new JSONArray(service.directPaymentTerminalIds()));
-                result.put("pendingTerminalIds", new JSONArray(DirectCardPayment.unresolvedTerminalIds(service)));
                 DirectCardPayment.recover(service);
+                result.put("pendingTerminalIds", new JSONArray(DirectCardPayment.activeTerminalIds(service)));
+                String requestId = call.getString("requestId");
+                if (requestId != null) {
+                    result.put("pendingRequest", DirectCardPayment.hasUnresolvedRequest(service, requestId));
+                }
                 call.resolve(result);
             } catch (Exception exception) {
                 JSObject result = new JSObject();

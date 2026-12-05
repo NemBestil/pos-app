@@ -20,11 +20,12 @@ final class DirectCardPayment {
     static void addListener(OutcomeListener listener) { listeners.add(listener); }
     static void removeListener(OutcomeListener listener) { listeners.remove(listener); }
     private static final String PREFS = "direct-card-payments";
+    private static final long RESULT_RETRY_WINDOW_MS = 3 * 60_000L;
+    private static final long RESULT_RETRY_INTERVAL_MS = 10_000L;
     private static final Set<String> running = ConcurrentHashMap.newKeySet();
     private static final Set<String> submittedPayments = ConcurrentHashMap.newKeySet();
     private static final Set<String> reporting = ConcurrentHashMap.newKeySet();
     private static final Set<String> cancelled = ConcurrentHashMap.newKeySet();
-    private static final Map<String, Integer> reportAttempts = new ConcurrentHashMap<>();
     private static final java.util.concurrent.ScheduledExecutorService reportRetries = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(operation -> {
         Thread thread = new Thread(operation, "DirectCardPaymentRetry");
         thread.setDaemon(true);
@@ -33,25 +34,44 @@ final class DirectCardPayment {
     private static SharedPreferences store(ForwarderService service) { return service.getSharedPreferences(PREFS, 0); }
     private static String key(ForwarderService service, String id) { return service.directPaymentBaseUrl() + ":" + id; }
 
-    static Set<String> unresolvedTerminalIds(ForwarderService service) {
+    static Set<String> activeTerminalIds(ForwarderService service) {
         Set<String> ids = new java.util.HashSet<>();
-        for (Map.Entry<String, ?> entry : store(service).getAll().entrySet()) {
-            if (!entry.getKey().startsWith(service.directPaymentBaseUrl() + ":")) continue;
+        String originPrefix = service.directPaymentBaseUrl() + ":";
+        for (String attemptKey : running) {
+            if (!attemptKey.startsWith(originPrefix)) continue;
             try {
-                JSONObject record = new JSONObject((String) entry.getValue());
-                if (!record.optBoolean("acknowledged")) ids.add(record.getJSONObject("prepared").getString("terminalId"));
+                String raw = store(service).getString(attemptKey, null);
+                if (raw != null) ids.add(new JSONObject(raw).getJSONObject("prepared").getString("terminalId"));
             } catch (Exception ignored) { }
         }
         return ids;
+    }
+
+    static boolean hasUnresolvedRequest(ForwarderService service, String requestId) {
+        String originPrefix = service.directPaymentBaseUrl() + ":";
+        for (Map.Entry<String, ?> entry : store(service).getAll().entrySet()) {
+            if (!entry.getKey().startsWith(originPrefix)) continue;
+            try {
+                JSONObject record = new JSONObject((String) entry.getValue());
+                if (!record.optBoolean("acknowledged") &&
+                    !"not_started".equals(record.optString("state")) &&
+                    requestId.equals(record.getJSONObject("prepared").optString("requestId"))) {
+                    return true;
+                }
+            } catch (Exception ignored) { }
+        }
+        return false;
     }
 
     static synchronized void start(ForwarderService service, JSONObject prepared) throws Exception {
         String id = prepared.getString("checkoutId");
         java.util.UUID.fromString(id);
         if (!service.directPaymentForwarderId().equals(prepared.getString("forwarderId"))) throw new Exception("Payment belongs to another tablet.");
-        if (service.directPaymentTarget(prepared.getString("terminalId")) == null) throw new Exception("This tablet cannot reach the selected terminal.");
+        String terminalId = prepared.getString("terminalId");
+        if (service.directPaymentTarget(terminalId) == null) throw new Exception("This tablet cannot reach the selected terminal.");
         String key = key(service, id);
         if (store(service).contains(key)) { recover(service); return; }
+        if (activeTerminalIds(service).contains(terminalId)) throw new Exception("A payment is already running on this terminal.");
         if (prepared.getLong("expiresAt") <= System.currentTimeMillis()) throw new Exception("The payment preparation expired.");
         int api = prepared.getInt("apiVersion");
         String operation = id.replace("-", "");
@@ -62,12 +82,13 @@ final class DirectCardPayment {
         else if (api != 2) throw new Exception("Unsupported terminal API.");
         JSONObject body = new JSONObject(prepared.getJSONObject("payment").getString("body"));
         if (!operation.equals(body.getJSONObject("customData").getString("saleAttemptId"))) throw new Exception("Payment identity mismatch.");
-        JSONObject record = new JSONObject().put("prepared", prepared).put("state", "started").put("origin", service.directPaymentBaseUrl());
-        // Commit before scheduling/network I/O. A process death from here on is
-        // ambiguous and recovery only reports it; it never replays payment POST.
+        JSONObject record = new JSONObject().put("prepared", prepared).put("state", "started")
+            .put("beforeSubmission", true).put("origin", service.directPaymentBaseUrl());
+        // Persist the attempt before scheduling. The pre-submission marker is
+        // cleared durably before payment POST becomes possible.
         if (!store(service).edit().putString(key, record.toString()).commit()) throw new Exception("Could not persist payment identity.");
         running.add(key);
-        service.enqueueDirectPayment(prepared.getString("terminalId"), () -> execute(service, key, record));
+        service.enqueueDirectPayment(terminalId, () -> execute(service, key, record));
     }
 
     private static void validateStep(JSONObject step, String method, String path) throws Exception {
@@ -80,6 +101,7 @@ final class DirectCardPayment {
             String key = key(service, prepared.getString("checkoutId"));
             if (store(service).contains(key)) return;
             JSONObject record = new JSONObject().put("prepared", prepared).put("state", "not_started").put("origin", service.directPaymentBaseUrl());
+            setResultDeadline(record);
             if (store(service).edit().putString(key, record.toString()).commit()) reportAsync(service, key, record);
         } catch (Exception ignored) { }
     }
@@ -119,11 +141,14 @@ final class DirectCardPayment {
         }
     }
 
+    private static void setResultDeadline(JSONObject record) throws org.json.JSONException {
+        record.put("reportUntil", System.currentTimeMillis() + RESULT_RETRY_WINDOW_MS);
+    }
+
     private static void execute(ForwarderService service, String key, JSONObject record) {
         boolean submitted = false;
         JSONObject prepared = record.optJSONObject("prepared");
         try {
-            reportAsync(service, key, record);
             JSONObject preflight = request(service, record, prepared.getJSONObject("preflight"), 5_000);
             record.put("preflight", preflight);
             JSONObject information = new JSONObject(preflight.getString("body"));
@@ -134,9 +159,14 @@ final class DirectCardPayment {
             if (!"None".equals(type) && !type.isEmpty() && !idleV1) throw new Exception("The terminal is busy.");
             synchronized (DirectCardPayment.class) {
                 if (cancelled.contains(key) || prepared.getLong("expiresAt") <= System.currentTimeMillis()) throw new Exception("Payment cancelled before submission.");
+                record.remove("beforeSubmission");
+                if (!store(service).edit().putString(key, record.toString()).commit()) {
+                    throw new Exception("Could not persist payment submission.");
+                }
                 submittedPayments.add(key);
                 submitted = true;
             }
+            reportStartAsync(service, record.getString("origin"), prepared);
             JSONObject response = request(service, record, prepared.getJSONObject("payment"), 5 * 60_000);
             if (prepared.getInt("apiVersion") == 1 && response.getInt("status") == 200) {
                 String operation = prepared.getString("checkoutId").replace("-", "");
@@ -155,7 +185,11 @@ final class DirectCardPayment {
         } catch (Exception exception) {
             try { record.put("state", submitted ? "unknown" : "not_started"); } catch (Exception ignored) { }
         } finally {
-            store(service).edit().putString(key, record.toString()).commit();
+            try {
+                record.remove("beforeSubmission");
+                setResultDeadline(record);
+                store(service).edit().putString(key, record.toString()).commit();
+            } catch (Exception ignored) { }
             synchronized (DirectCardPayment.class) {
                 submittedPayments.remove(key);
                 running.remove(key);
@@ -186,64 +220,106 @@ final class DirectCardPayment {
     }
 
     static synchronized void recover(ForwarderService service) {
+        String originPrefix = service.directPaymentBaseUrl() + ":";
         for (Map.Entry<String, ?> entry : store(service).getAll().entrySet()) {
-            if (!entry.getKey().startsWith(service.directPaymentBaseUrl() + ":") || running.contains(entry.getKey())) continue;
+            if (running.contains(entry.getKey())) continue;
             try {
                 JSONObject record = new JSONObject((String) entry.getValue());
                 if (record.optBoolean("acknowledged")) {
                     if (record.optLong("expiresAt", Long.MAX_VALUE) < System.currentTimeMillis() - 24 * 60 * 60_000L) store(service).edit().remove(entry.getKey()).commit();
                     continue;
                 }
-                if ("started".equals(record.optString("state"))) { record.put("state", "unknown"); store(service).edit().putString(entry.getKey(), record.toString()).commit(); }
+                if (!entry.getKey().startsWith(originPrefix)) continue;
+                boolean interrupted = "started".equals(record.optString("state"));
+                if (interrupted) {
+                    record.put("state", record.optBoolean("beforeSubmission") ? "not_started" : "unknown");
+                    record.remove("beforeSubmission");
+                }
+                boolean needsDeadline = !record.has("reportUntil");
+                if (needsDeadline) setResultDeadline(record);
+                if (interrupted || needsDeadline) {
+                    if (!store(service).edit().putString(entry.getKey(), record.toString()).commit()) continue;
+                }
                 reportAsync(service, entry.getKey(), record);
             } catch (Exception ignored) { }
         }
     }
 
+    private static JSONObject postResult(String origin, String token, String body) throws Exception {
+        HttpURLConnection connection = (HttpURLConnection) new URL(origin + "/api/_internal/direct-card-payment").openConnection();
+        try {
+            connection.setInstanceFollowRedirects(false);
+            connection.setRequestMethod("POST");
+            connection.setConnectTimeout(5_000);
+            connection.setReadTimeout(10_000);
+            connection.setRequestProperty("Authorization", "Bearer " + token);
+            connection.setRequestProperty("Content-Type", "application/json");
+            connection.setDoOutput(true);
+            try (OutputStream output = connection.getOutputStream()) {
+                output.write(body.getBytes(StandardCharsets.UTF_8));
+            }
+            int status = connection.getResponseCode();
+            return status == 200 ? new JSONObject(read(connection, status)) : null;
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    private static void reportStartAsync(ForwarderService service, String origin, JSONObject prepared) {
+        final String token = service.directPaymentToken();
+        Thread notice = new Thread(() -> {
+            try {
+                String body = new JSONObject().put("prepared", prepared).put("state", "started").toString();
+                postResult(origin, token, body);
+            } catch (Exception ignored) { /* The durable result is reported separately. */ }
+        }, "DirectCardPaymentStart");
+        notice.setDaemon(true);
+        notice.start();
+    }
+
     private static void reportAsync(ForwarderService service, String key, JSONObject record) {
-        if (!record.optString("origin").equals(service.directPaymentBaseUrl())) return;
-        final String origin = service.directPaymentBaseUrl();
+        final long deadline = record.optLong("reportUntil");
+        final String origin = record.optString("origin");
+        long now = System.currentTimeMillis();
+        if (deadline <= now || deadline > now + RESULT_RETRY_WINDOW_MS || !origin.equals(service.directPaymentBaseUrl())) {
+            return;
+        }
         final String token = service.directPaymentToken();
         final String body = record.toString();
         if (!reporting.add(key)) return;
         Thread worker = new Thread(() -> {
-            boolean accepted = false;
+            boolean acknowledged = false;
             try {
-                HttpURLConnection connection = (HttpURLConnection) new URL(origin + "/api/_internal/direct-card-payment").openConnection();
-                try {
-                    connection.setInstanceFollowRedirects(false);
-                    connection.setRequestMethod("POST"); connection.setConnectTimeout(5_000); connection.setReadTimeout(10_000);
-                    connection.setRequestProperty("Authorization", "Bearer " + token);
-                    connection.setRequestProperty("Content-Type", "application/json"); connection.setDoOutput(true);
-                    try (OutputStream output = connection.getOutputStream()) { output.write(body.getBytes(StandardCharsets.UTF_8)); }
-                    accepted = connection.getResponseCode() == 200;
-                    if (accepted && !"started".equals(new JSONObject(body).getString("state"))) {
-                        if ("resolved".equals(new JSONObject(body).getString("state"))) {
-                            String outcome = new JSONObject(record.getJSONObject("response").getString("body")).optString("transactionOutcome");
-                            for (OutcomeListener listener : listeners) {
-                                try { listener.onOutcome(record.getJSONObject("prepared").getString("checkoutId"), outcome); }
-                                catch (RuntimeException ignored) { /* UI delivery cannot block durable result acknowledgement. */ }
-                            }
-                        }
-                        // Keep only the once-only tombstone after authoritative acknowledgement.
-                        store(service).edit().putString(key, new JSONObject().put("acknowledged", true).put("expiresAt", record.getJSONObject("prepared").getLong("expiresAt")).toString()).commit();
-                        reportAttempts.remove(key);
+                JSONObject reply = postResult(origin, token, body);
+                if (reply == null || !reply.optBoolean("accepted")) return;
+                JSONObject prepared = record.getJSONObject("prepared");
+                JSONObject tombstone = new JSONObject()
+                    .put("acknowledged", true)
+                    .put("expiresAt", prepared.getLong("expiresAt"));
+                acknowledged = store(service).edit().putString(key, tombstone.toString()).commit();
+                if (acknowledged && "resolved".equals(record.getString("state"))) {
+                    JSONObject outcome = new JSONObject(record.getJSONObject("response").getString("body"));
+                    for (OutcomeListener listener : listeners) {
+                        try { listener.onOutcome(prepared.getString("checkoutId"), outcome.optString("transactionOutcome")); }
+                        catch (RuntimeException ignored) { /* UI delivery cannot affect acknowledgement. */ }
                     }
-                } finally { connection.disconnect(); }
-            } catch (Exception ignored) { /* getStatus/reconnection retries the saved result, never payment. */ }
+                }
+            } catch (Exception ignored) { /* Keep the saved evidence for retry. */ }
             finally {
-                reporting.remove(key);
-                String latest = store(service).getString(key, null);
-                if (latest != null && !latest.equals(body) && !latest.contains("\"acknowledged\":true")) {
-                    try { reportAsync(service, key, new JSONObject(latest)); } catch (Exception ignored) { }
-                } else if (!accepted && latest != null && !latest.contains("\"acknowledged\":true")) {
-                    int attempt = reportAttempts.merge(key, 1, Integer::sum);
-                    if (attempt <= 5) reportRetries.schedule(() -> {
-                        String current = store(service).getString(key, null);
-                        if (current != null && !current.contains("\"acknowledged\":true")) {
-                            try { reportAsync(service, key, new JSONObject(current)); } catch (Exception ignored) { }
-                        }
-                    }, 1_000L * attempt, java.util.concurrent.TimeUnit.MILLISECONDS);
+                if (acknowledged || deadline <= System.currentTimeMillis()) {
+                    reporting.remove(key);
+                } else {
+                    // Keep the reporting claim until the retry so snapshots
+                    // and status requests cannot speed up delivery attempts.
+                    reportRetries.schedule(() -> {
+                        reporting.remove(key);
+                        String saved = store(service).getString(key, null);
+                        if (saved == null) return;
+                        try {
+                            JSONObject latest = new JSONObject(saved);
+                            if (!latest.optBoolean("acknowledged")) reportAsync(service, key, latest);
+                        } catch (org.json.JSONException ignored) { }
+                    }, RESULT_RETRY_INTERVAL_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
                 }
             }
         }, "DirectCardPaymentResult");
