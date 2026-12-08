@@ -1847,6 +1847,8 @@ public class ForwarderService extends Service {
             final String finalDeliveryToken = deliveryToken;
 
             final boolean combinedStart = job.optBoolean("supportsClaimAndStart", false);
+            Log.i(TAG, "Terminal job received jobId=" + finalJobId
+                + " lifecycle=" + (combinedStart ? "claim_and_start" : "claim_then_start"));
             if (!combinedStart && deliveryToken.equals(cancelledTerminalJobs.remove(finalJobId))) {
                 postTerminalCancellation(finalJobId, deliveryToken, false);
                 return;
