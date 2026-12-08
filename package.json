@@ -1,6 +1,6 @@
 {
   "name": "nembestil-pos3-app",
-  "version": "1.4.14",
+  "version": "1.4.15",
   "type": "module",
   "private": true,
   "scripts": {
