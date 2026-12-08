@@ -913,6 +913,7 @@ public class ForwarderService extends Service {
                 return;
             }
             if ("print.job".equals(type) && payload != null) {
+                Log.i(TAG, "Print job received jobId=" + payload.optString("jobId"));
                 enqueueSocketPrintJob(payload);
                 return;
             }
@@ -1748,6 +1749,8 @@ public class ForwarderService extends Service {
                 }
             };
             content.writeTo(new OutputStream() {
+                private boolean started;
+
                 @Override
                 public void write(int value) throws IOException {
                     write(new byte[] {(byte) value}, 0, 1);
@@ -1759,6 +1762,10 @@ public class ForwarderService extends Service {
                     while (offset < end) {
                         int transferred = connection.bulkTransfer(endpoint, bytes, offset, end - offset, timeoutMs);
                         if (transferred <= 0) throw new IOException("USB bulk transfer failed at byte " + offset);
+                        if (!started) {
+                            started = true;
+                            Log.i(TAG, "USB print first transfer jobId=" + jobId);
+                        }
                         offset += transferred;
                     }
                 }
@@ -1839,12 +1846,13 @@ public class ForwarderService extends Service {
             final String finalBody = requestBody;
             final String finalDeliveryToken = deliveryToken;
 
-            if (deliveryToken.equals(cancelledTerminalJobs.remove(finalJobId))) {
+            final boolean combinedStart = job.optBoolean("supportsClaimAndStart", false);
+            if (!combinedStart && deliveryToken.equals(cancelledTerminalJobs.remove(finalJobId))) {
                 postTerminalCancellation(finalJobId, deliveryToken, false);
                 return;
             }
 
-            if (!updateTerminalJobLifecycle(finalJobId, finalDeliveryToken, "claim")) {
+            if (!combinedStart && !updateTerminalJobLifecycle(finalJobId, finalDeliveryToken, "claim")) {
                 Log.i(TAG, "Server rejected terminal job claim jobId=" + finalJobId);
                 return;
             }
@@ -1857,7 +1865,8 @@ public class ForwarderService extends Service {
                 finalHeaders,
                 finalBody,
                 finalTimeoutMs,
-                finalDeliveryToken
+                finalDeliveryToken,
+                combinedStart
             );
             if ("modeless".equals(operationMode) || "concurrent".equals(operationMode)) {
                 Thread worker = new Thread(operation, "ForwarderTerminalConcurrentJob-" + jobId);
@@ -1890,15 +1899,18 @@ public class ForwarderService extends Service {
         JSONObject headers,
         String body,
         int timeoutMs,
-        String deliveryToken
+        String deliveryToken,
+        boolean combinedStart
     ) {
-        if (deliveryToken.equals(cancelledTerminalJobs.remove(jobId))) {
+        if (!combinedStart && deliveryToken.equals(cancelledTerminalJobs.remove(jobId))) {
             postTerminalCancellation(jobId, deliveryToken, false);
             return;
         }
-        if (!updateTerminalJobLifecycle(jobId, deliveryToken, "start")) {
-            Log.i(TAG, "Server cancelled terminal job before start jobId=" + jobId);
-            postTerminalCancellation(jobId, deliveryToken, false);
+        if (!updateTerminalJobLifecycle(jobId, deliveryToken, combinedStart ? "claim_and_start" : "start")) {
+            Log.i(TAG, "Terminal job start was not authorized jobId=" + jobId);
+            // A duplicate or missing response can refer to an already started job.
+            // Only the original execution may report its outcome.
+            if (!combinedStart) postTerminalCancellation(jobId, deliveryToken, false);
             return;
         }
         dispatchTerminalRequest(jobId, paymentTerminalId, path, method, headers, body, timeoutMs, deliveryToken);
